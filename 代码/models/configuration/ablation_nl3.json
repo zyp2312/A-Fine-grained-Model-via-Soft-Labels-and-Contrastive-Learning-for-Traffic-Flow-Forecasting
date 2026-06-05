@@ -1,0 +1,9 @@
+{
+  "in_channels": 1,
+  "mid_channels": 64,
+  "num_layers": 3,
+  "num_pred_classes": 8,
+  "text_embed_dim": 536,
+  "pool_size": 16,
+  "dropout_rate": 0.3
+}

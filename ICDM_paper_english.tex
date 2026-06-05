@@ -1,0 +1,448 @@
+\documentclass[conference]{IEEEtran}
+% \IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{A Fine-grained Model via Soft Labels and Contrastive Learning for Traffic Flow Forecasting}
+
+\author{
+\IEEEauthorblockN{First Author}
+\IEEEauthorblockA{\textit{Affiliation}\\
+City, Country\\
+Email}
+\and
+\IEEEauthorblockN{Second Author}
+\IEEEauthorblockA{\textit{Affiliation}\\
+City, Country\\
+Email}
+\and
+\IEEEauthorblockN{Third Author}
+\IEEEauthorblockA{\textit{Affiliation}\\
+City, Country\\
+Email}
+}
+
+\maketitle
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{architecture.pdf}
+\caption{Overall framework of the Fine-grained Model.}
+\label{fig:architecture}
+\end{figure*}
+
+\begin{abstract}
+Traffic flow forecasting models (TFFMs) exhibit substantial performance variation across time segments: a model that performs well on one segment may yield poor predictions on another. Rather than pursuing a single best model---the prevailing paradigm---we propose to harness the complementary strengths of multiple TFFMs through per-segment model selection. We introduce the \emph{Fine-grained Model}, which, given a pool of pre-trained TFFMs, adaptively selects the most suitable TFFM for each time segment. The architecture integrates three technical components: (i) soft label supervision that encodes fine-grained inter-TFFM performance relationships via inverse-MAE normalization with temperature sharpening, thereby preserving subtle performance distinctions that hard labels discard; (ii) metadata-guided contrastive learning that aligns time series representations with structured scene descriptions, replacing handcrafted augmentations that risk corrupting traffic-specific semantics; and (iii) a unified feature extraction pipeline that accommodates heterogeneous node scales across datasets through PCA-based dimensionality reduction.
+
+Experiments on four public traffic datasets (170--883 nodes) demonstrate that the Fine-grained Model reduces MAE by 3.88\% over the best single TFFM and by 16.22\% over random selection, with an Oracle gap of 1.75\%. Notably, the best single TFFM ranks last on approximately 2\% of time segments; on these segments, the Fine-grained Model selects a top-3 TFFM with roughly 95\% probability, substantially mitigating catastrophic prediction errors. Ablation studies confirm that each component contributes complementary gains and that the three techniques produce a synergistic effect beyond the sum of their individual contributions.
+\end{abstract}
+
+\begin{IEEEkeywords}
+fine-grained prediction, soft labels, contrastive learning, traffic forecasting, TFFM selection
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Traffic flow forecasting is fundamental to Intelligent Transportation Systems (ITS), directly impacting traffic management, congestion mitigation, and route planning. Short-term forecasting is accuracy-sensitive: modest errors propagate into suboptimal control decisions, exacerbating congestion or even causing accidents.
+
+Recent advances have produced diverse high-performance forecasting architectures, including DCRNN~\cite{dcrnn} (diffusion convolution), GraphWaveNet~\cite{graphwavenet} (adaptive adjacency learning), AGCRN~\cite{agcrn} (node-adaptive parameter generation), and D2STGNN~\cite{d2stgnn} (decoupled signal modeling). These models capture traffic dynamics from complementary perspectives---spatial dependency, temporal patterns, and dynamic graph structure---each with distinct strengths. Yet a critical question remains: \textbf{model performance varies substantially across time segments, and no single architecture dominates across all of them.} During peak congestion, diffusion-based models better capture propagation; during off-peak hours, adaptive graph models yield more accurate predictions.
+
+A natural question is whether one can instead train a \emph{stronger unified model} to cover all scenarios. We argue that this strategy faces substantial challenges under current architectural paradigms, for two reasons.
+
+First, from a \emph{mechanistic} perspective, the architectural diversity among existing models indicates their performance differences are structural and complementary. DCRNN models congestion propagation via diffusion convolution; AGCRN captures dynamic node interactions through adaptive graph learning; D2STGNN separates diffusion from inherent fluctuation via signal decoupling. Each targets a \emph{distinct} traffic pattern---congestion propagation, node-level interaction, and periodic fluctuation---that are complementary rather than substitutable. A single architecture is thus unlikely to perform optimally across all scenarios.
+
+Second, from an \emph{empirical} perspective, benchmark studies~\cite{traffic_benchmark,traffic_survey} have documented that the relative performance rankings of different TFFMs are unstable across time periods and traffic conditions. Within our pre-trained TFFM pool, the best single TFFM consistently falls short of the Oracle upper bound. On PEMS04, the gap between the best single TFFM and the Oracle bound is 1.54 MAE---approximately 8.9\% of the best single TFFM's error could be eliminated through per-segment model switching. Moreover, the single best model overall is optimal in fewer than half of all time segments on several datasets, and TFFM performance rankings are highly consistent across adjacent hours (mean Spearman $\rho = 0.91$), confirming that within-pool complementarity is temporally consistent rather than random.
+
+These observations motivate a \emph{complementary} strategy: rather than training a stronger single model, we construct the \emph{Fine-grained Model}, which learns a dynamic selection mechanism that adaptively chooses the most suitable TFFM under varying traffic conditions---in contrast to conventional ensemble methods that statically combine all models. Our main contributions are as follows:
+
+\begin{enumerate}
+\item \textbf{Problem reframing}: We reframe the task from training a stronger single TFFM to per-segment TFFM selection that exploits the complementary strengths of multiple pre-trained models. This reframing directly addresses the inherent limitation that no single architecture dominates across all time segments, and it opens a new axis of improvement orthogonal to architectural innovation.
+
+\item \textbf{System integration}: We combine three established techniques---inverse-MAE soft label supervision, metadata-guided contrastive learning, and PCA-based unified feature extraction---into a working pipeline for TFFM selection across datasets with heterogeneous node scales. All candidate TFFMs reuse pre-trained weights; only the lightweight selector (approximately 0.5M parameters) requires training, substantially reducing computational overhead relative to training new forecasting architectures.
+
+\item \textbf{Multi-region training data pooling}: By pooling time segments from four public traffic datasets spanning distinct metropolitan areas (170--883 nodes), the Fine-grained Model learns time-segment-to-TFFM mappings from richer and more diverse traffic patterns than any single dataset can provide, yielding stronger generalization capability.
+
+\item \textbf{Empirical findings}: On four public traffic datasets, the Fine-grained Model outperforms every single TFFM and approaches the Oracle upper bound (gap: 1.75\%). We provide evidence that TFFM complementarity across time segments is temporally consistent rather than random (mean adjacent Spearman $\rho = 0.91$, best-model persistence 66.5\%--85.3\%). Furthermore, the best single TFFM ranks last on approximately 2\% of time segments; on these segments, the Fine-grained Model selects a top-3 TFFM with roughly 95\% probability, effectively suppressing tail risk---a capability that has no analogue in single-model or static-ensemble approaches.
+\end{enumerate}
+
+\section{Related Work}
+
+Traffic flow forecasting and time series representation learning have been extensively studied within the data mining and intelligent transportation communities. The lines of research most closely related to our work fall into two categories: traffic flow forecasting models, and time series representation learning with contrastive learning. We review key advances in each direction and position our work relative to them.
+
+\subsection{Traffic Flow Forecasting Models}
+
+Traffic flow forecasting has evolved from traditional statistical approaches to deep learning paradigms, with Graph Neural Networks (GNNs) emerging as the dominant framework. Representative architectures include DCRNN~\cite{dcrnn} (diffusion convolution), GraphWaveNet~\cite{graphwavenet} (adaptive adjacency learning), AGCRN~\cite{agcrn} (node-adaptive parameter generation), D2STGNN~\cite{d2stgnn} (decoupled signal modeling), STGCN~\cite{stgcn} (spatio-temporal graph convolution), STFGNN~\cite{stfgnn} (spatial-temporal fusion), STGODE~\cite{stgode} (graph neural ODE), and MegaCRN~\cite{megacrn} (meta-graph convolution). Attention-based methods such as ASTGCN~\cite{astgcn} and Transformer-based architectures~\cite{traffic_transformer,sttn} have also demonstrated competitive performance. More recently, state-space model-based methods (e.g., Spatial-Mamba~\cite{spatial_mamba}) and patch-based time series modeling (e.g., PatchTST~\cite{patchtst}) have achieved competitive results.
+
+Despite this proliferation of architectures, the dominant research trajectory remains proposing new individual models. We argue that the diminishing marginal returns from this trajectory---coupled with consistent empirical evidence that no single architecture dominates across all scenarios~\cite{traffic_benchmark,traffic_survey,mtgnn}---motivate a complementary direction: \emph{learning to exploit the complementary strengths of existing architectures} through fine-grained TFFM selection.
+
+One natural approach is per-instance model selection, studied as dynamic classifier/regressor selection (DCS/DRS). DCS methods such as KNORA and META-DES~\cite{des_survey} define a competence region per base model and select via nearest-neighbor hard voting~\cite{mendes2012ensemble}. Our Fine-grained Model belongs to the DCS paradigm but replaces the competence region and hard voting with contrastive learning and soft label supervision, obviating explicit neighborhood retrieval in high-dimensional feature spaces where raw proximity correlates poorly with model optimality. Mixture-of-Experts (MoE) routing~\cite{shazeer2017moe} distributes inputs to expert sub-networks via a gating mechanism; our selector shares this philosophy, but candidate models are independently pre-trained domain architectures rather than jointly optimized experts, preserving the architectural diversity that drives complementarity.
+
+\subsection{Time Series Representation Learning and Contrastive Learning}
+
+Contrastive learning, pioneered by SimCLR~\cite{simclr} in vision, has been increasingly adopted for time series analysis. TS2Vec~\cite{ts2vec} introduces hierarchical contrastive learning for classification, forecasting, and anomaly detection. TNC~\cite{tnc} leverages temporal neighborhood similarity for unsupervised representation. TS-TCC~\cite{tstcc} employs temporal and contextual contrasting. CoST~\cite{cost} adopts dual-channel contrastive learning in time and frequency domains. Zhang et al.~\cite{ts_contrastive} provide a comprehensive survey.
+
+These methods rely on handcrafted augmentations to construct positive pairs---a practice inherited from vision that is poorly suited to traffic time series: random masking or permutation can erase critical signals such as sudden flow surges and congestion onset patterns. We instead adopt metadata-guided contrastive learning: each segment's time series features and its structured scene description (location, time-of-day, weather) form a positive pair, leveraging naturally paired multimodal metadata to learn discriminative representations while avoiding augmentation-induced semantic corruption. To our knowledge, this is the first application of metadata-guided contrastive learning to TFFM selection.
+
+
+\section{Problem Formulation}
+
+\subsection{Notation and Definitions}
+
+\textbf{Definition 1 (Traffic network).} The traffic network is modeled as a directed weighted graph $\mathcal{G} = (\mathcal{V}, \mathcal{E}, \mathbf{A})$, where $\mathcal{V} = \{v_1, \ldots, v_N\}$ is a set of $N$ nodes representing traffic sensors or road intersections; $\mathcal{E} \subseteq \mathcal{V} \times \mathcal{V}$ denotes the set of directed edges representing road segments; and $\mathbf{A} \in \mathbb{R}^{N \times N}$ is the adjacency matrix encoding connectivity between nodes. $\mathbf{A}_{ij} > 0$ if a directed edge exists from $v_i$ to $v_j$, and $\mathbf{A}_{ij} = 0$ otherwise.
+
+\textbf{Definition 2 (Traffic flow tensor).} Traffic flow is represented as a tensor $\mathbf{X} = [\mathbf{X}_{t-T+1}, \ldots, \mathbf{X}_t] \in \mathbb{R}^{T \times N \times F}$, where $T$ denotes the number of historical time steps, $N$ is the number of sensor nodes (varying across datasets from 170 to 883), and $F$ is the number of traffic flow features (e.g., flow, speed, occupancy). In our datasets, $F = 1$. $\mathbf{X}_{t,i,f}$ denotes the $f$-th feature of node $i$ at time step $t$.
+
+\textbf{Definition 3 (Time segment).} Raw traffic time series data are partitioned via a sliding window into consecutive overlapping \emph{time segments}, with a window length of $T = 12$ time steps (1 hour) and a stride of $\Delta = 1$ time step (5 minutes). Each segment contains 12 steps, corresponding to 1 hour of historical observations, and the prediction target is the subsequent 12 steps (i.e., the following 1 hour). Since adjacent segments advance by only one step, they overlap by 11 steps: for instance, 1:00--2:00 constitutes one segment, and sliding forward by one step yields 1:05--2:05 as the next. Each segment is denoted as $X_i \in \mathbb{R}^{T \times N \times F}$, with the corresponding future ground truth state denoted as $Y_i^{\text{true}} \in \mathbb{R}^{T' \times N \times F}$, where $T=12$ and $T'=12$.
+
+\subsection{Problem Formalization}
+
+Given historical traffic observations $\mathbf{X}$ and the road network structure $\mathcal{G}$, traffic flow forecasting aims to learn a mapping function $\mathcal{F}$ that outputs future traffic flows $\hat{\mathbf{Y}} = [\mathbf{X}_{t+1}, \ldots, \mathbf{X}_{t+T'}] \in \mathbb{R}^{T' \times N \times F}$ as close as possible to the ground truth $\mathbf{Y}$:
+\begin{equation}
+\hat{\mathbf{Y}} = \mathcal{F}(\mathbf{X}, \mathcal{G}).
+\end{equation}
+
+\section{Method}
+
+As established in Section~I, different TFFMs excel on different time segments, with no single model dominating across all of them. This empirical fact is the departure point for our method: rather than improving any individual TFFM, we design a selection mechanism that dynamically assigns each segment to its most suitable TFFM. This section presents the detailed design of the Fine-grained Model, organized around three technical challenges and their corresponding solutions.
+
+Each time segment $X_i \in \mathbb{R}^{T \times N \times F}$ (see Definition~3) serves as the model input. Given $K$ pre-trained TFFMs $\mathcal{M} = \{M_1, \ldots, M_K\}$, the \emph{ideal selection} for segment $X_i$ is the TFFM whose prediction best matches the ground truth future state $Y_i^{\text{true}} \in \mathbb{R}^{T' \times N \times F}$:
+\begin{equation}
+k^*(X_i) = \arg\min_{k \in \{1, \ldots, K\}} \text{MAE}(M_k(X_i), Y_i^{\text{true}}).
+\end{equation}
+However, this ideal selector requires $Y_i^{\text{true}}$, which is unavailable at inference. We therefore learn an approximate selection function $f_\theta: \mathbb{R}^{T \times N \times F} \to \{1, \ldots, K\}$ parameterized by a lightweight neural network (the \emph{selector}, $\sim$0.5M parameters) whose forward pass predicts the most suitable TFFM directly from the input segment. The selector is trained to imitate $k^*(X_i)$ using a combination of hard and soft supervision signals derived from a precomputed error matrix (see Section~IV-E). At inference, the selector first identifies the target TFFM via a forward pass; only that TFFM then executes to produce the final prediction $\hat{Y}_i = M_{f_\theta(X_i)}(X_i)$. The selector forward pass takes approximately 1ms per segment, imposing negligible overhead relative to the selected TFFM.
+
+Learning $f_\theta$ presents three challenges. First, heterogeneous node scales across datasets (170--883 nodes) yield variable feature dimensions, precluding a fixed-size input to the selector. Second, hard labels retain only the index of the best TFFM, discarding the relative performance ordering among models---when two TFFMs differ by merely 0.1 MAE, the hard label collapses this distinction into a binary correct/incorrect decision. Third, Euclidean proximity in raw time series feature space correlates poorly with shared TFFM optimality, rendering raw features insufficiently discriminative for reliable selection. The following subsections address each challenge in turn: unified feature extraction with PCA alignment (challenge 1), soft label supervision with temperature sharpening (challenge 2), and metadata-guided contrastive alignment (challenge 3).
+
+\subsection{Overall Architecture}
+
+The architecture, illustrated in Fig.~\ref{fig:architecture}, comprises four modules addressing the three challenges identified above. (1)~Unified feature extraction and PCA alignment: extracts multi-category raw features from each time segment and compresses them via PCA to a fixed 536-dimensional vector, eliminating interference from heterogeneous node scales (challenge 1). (2)~Soft label supervision: converts the prediction errors of all $K$ TFFMs into a probability distribution via temperature-sharpened inverse-MAE normalization, and supervises the selector output through KL divergence, preserving fine-grained inter-TFFM performance relationships that hard labels discard (challenge 2). (3)~Text encoding and contrastive alignment: encodes scene descriptions via BERT and aligns them with compressed time series features through a symmetric InfoNCE objective, learning discriminative representations for TFFM selection (challenge 3). (4)~ResNet-based TFFM selector: fuses PCA features with text embeddings and outputs a $K$-way TFFM selection probability distribution, trained under the joint supervision of hard-label cross-entropy, soft-label KL divergence, and the contrastive loss.
+
+\subsection{Unified Feature Extraction and PCA Alignment}
+
+The number of nodes $N$ varies substantially across datasets (170--883), yet the downstream TFFM selector requires fixed-dimensional input. To address this challenge (Section~IV-A, challenge~1), we extract a structured set of raw features from each time segment and map them to a fixed-dimensional representation via PCA, obtaining a vector independent of $N$. Rather than applying dataset-specific architectures, this design unifies heterogeneous datasets under a single feature extraction pipeline, enabling the selector to train on pooled data from all regions.
+
+\subsubsection{Raw Feature Extraction}
+
+For each input segment $X_i \in \mathbb{R}^{12 \times N}$, we extract four categories of raw features, each designed to capture a distinct dimension of traffic state relevant to discriminating among TFFMs: \textbf{per-node temporal statistics} ($8N$-d: mean, standard deviation, maximum, minimum, median, 25th and 75th percentiles, and sum, each computed per node across the $T$ time steps); \textbf{spatial neighborhood features} ($N$-d: for each node, the mean flow value of its adjacent neighbors across all time steps, capturing local spatial context); \textbf{graph spectral features} (10-d: the 10 smallest Laplacian eigenvalues of the road network graph, encoding global graph connectivity); and \textbf{temporal periodicity features} (24-d: 12-d intra-day statistics---historical means for the same time-of-day interval---and 12-d intra-week statistics---historical means for the same day-of-week and time interval---capturing daily and weekly traffic periodicity; all historical statistics are computed exclusively within the training split to prevent data leakage).
+
+Concatenating the above yields a raw feature vector $F_{\text{raw}} \in \mathbb{R}^{d_N}$, where $d_N = 9N + 34$ depends on the node count $N$.
+
+\subsubsection{PCA-Based Dimensionality Reduction}
+
+To reduce the variable-dimensional raw features (1,564--7,981 dimensions across datasets with 170--883 nodes) to a fixed dimension for the downstream selector, we apply Principal Component Analysis (PCA). A StandardScaler is fitted on all segment raw features for normalization, after which IncrementalPCA projects the standardized features to 512 dimensions (the choice of 512 is supported by the sensitivity analysis in Section~V-D; this dimensionality achieves the best performance among all configurations examined):
+\begin{equation}
+F_{\text{PCA}} = \text{PCA}_{512}\bigl(\text{StandardScaler}(F_{\text{raw}})\bigr) \in \mathbb{R}^{512}.
+\end{equation}
+
+PCA preserves the dominant variance structures during compression. Compared to global pooling across nodes, structured feature extraction followed by PCA retains spatial heterogeneity---including which nodes are congested and the direction of congestion propagation---which is critical for discriminating TFFM performance across traffic patterns. The 512 retained components capture 99.63\%--99.98\% of the cumulative variance (original dimensionality 1,564--7,981), confirming negligible information loss. To prevent data leakage, the StandardScaler and PCA model are fitted exclusively on the training split and then applied to the validation and test splits.
+
+\subsubsection{Feature Fusion}
+
+The final feature vector concatenates the PCA features with 24-dimensional global statistical features $F_{\text{Stat}}$ (mean, min, max, percentiles, peak-to-peak, etc.; invariant to node count):
+\begin{equation}
+F = [F_{\text{PCA}}; F_{\text{Stat}}] \in \mathbb{R}^{536},
+\end{equation}
+which is fully decoupled from $N$: the output dimensionality remains 536 regardless of whether $N=170$ or $N=883$. The PCA model and scaler are fitted offline before training; at both training and inference time, only matrix multiplication is required, incurring no additional computational overhead.
+
+\subsection{Text Encoding and Contrastive Alignment}
+
+Each segment is associated with a structured scene description that encodes contextual metadata: geographic region, time-of-day category (e.g., peak/off-peak/weekend), temperature, humidity, and weather conditions. Historical weather data are obtained from the Open-Meteo Historical Weather API~\cite{openmeteo} (ERA5 reanalysis combined with local station observations), queried independently per dataset using their corresponding geographic coordinates.
+
+These descriptions are encoded via a pre-trained BERT-base-uncased model~\cite{bert}, and the resulting 768-dimensional [CLS] token representation is projected to 536 dimensions through a two-layer MLP ($768 \rightarrow 256 \rightarrow 536$, ReLU activation):
+\begin{equation}
+S = \text{MLP}_{\text{text}}(\text{BERT}(text)) \in \mathbb{R}^{536}.
+\end{equation}
+
+All scene descriptions are precomputed offline via BERT before training, thereby eliminating BERT inference overhead during both training and inference.
+
+Text encoding and contrastive learning are jointly designed: the text embeddings serve both as input to the multimodal fusion module and as positive anchors for contrastive learning. We align time series features with text embeddings via metadata-guided contrastive learning using a symmetric InfoNCE objective. Let $q_i = \text{MLP}_{\text{TS}}(F_i) / \|\text{MLP}_{\text{TS}}(F_i)\|_2$ and $k_i = S_i / \|S_i\|_2$ be the L2-normalized time series and text embeddings for segment $i$ in a batch of size $B$. The per-sample loss is defined as:
+\begin{equation}
+\ell(u, v) = -\log\frac{\exp(u^\top v)}{\sum_{j=1}^{B}\exp(u^\top k_j)}.
+\end{equation}
+The total contrastive loss averages $\ell$ symmetrically over both modalities:
+\begin{equation}
+\mathcal{L}_{\text{CL}} = \frac{1}{2B}\sum_{i=1}^{B} \bigl[ \ell(q_i, k_i) + \ell(k_i, q_i) \bigr].
+\end{equation}
+
+This formulation leverages the text modality's contextual cues (location, time, weather) in place of handcrafted augmentations, thereby avoiding the risk that operations such as random masking could erase critical signals such as sudden flow surges. The design parallels CLIP~\cite{clip}, with (time series, scene description) replacing (image, caption) as positive pairs. A key advantage over augmentation-based contrastive methods is that scene descriptions provide semantically meaningful supervision: segments with similar traffic conditions (e.g., weekday peak hours under clear weather) are pulled together in representation space, which directly serves the downstream TFFM selection task.
+
+\subsection{ResNet-based TFFM Selector}
+
+The TFFM selector employs a ResNet architecture~\cite{resnet} with 5 residual blocks. We choose ResNet over Transformer or MLP architectures because residual connections facilitate gradient propagation in medium-depth networks and yield stable performance on classification tasks with 536-dimensional input---a regime where Transformers offer no clear advantage. Input features first pass through BatchNorm1d for per-feature normalization to eliminate scale discrepancies between PCA and statistical features, and a dataset embedding (Embedding, 4$\times$32-d) is introduced to enable the model to capture distributional differences across cities.
+
+The network structure is as follows:
+\begin{enumerate}
+\item \textbf{Temporal encoder}: 5 ResNetBlocks, with an initial channel count of 1 and intermediate channels of 64, progressively expanding to capture multi-scale features.
+\item \textbf{Temporal post-processor}: A TSProcessor (fully connected layers $2048 \rightarrow 512 \rightarrow 536$) maps the encoded time series features to the same dimensional space as the text features, enabling effective multimodal fusion.
+\item \textbf{Multimodal fusion}: Concatenation of the encoded PCA features, text features, and dataset embedding: $F_{\text{fusion}} = [F^{\text{enc}}; S; D] \in \mathbb{R}^{1104}$.
+\item \textbf{Selection head}: A three-layer fully connected network $1104 \rightarrow 512 \rightarrow 256 \rightarrow K$ (final layer without bias), outputting $K=8$ dimensional logits, followed by Softmax to produce the TFFM selection probability distribution $P \in \mathbb{R}^{K}$.
+\end{enumerate}
+
+The forward pass can be expressed as:
+\begin{align}
+F_{\text{norm}} &= \text{BatchNorm}(F) \in \mathbb{R}^{536}, \\
+F^{\text{enc}} &= \text{TSProcessor}(\text{ResNet}(F_{\text{norm}})) \in \mathbb{R}^{536}, \\
+F_{\text{fusion}} &= [F^{\text{enc}}; S; D] \in \mathbb{R}^{1104}, \\
+P &= \text{Softmax}(\text{FC}_{\text{no-bias}}(F_{\text{fusion}})) \in \mathbb{R}^{K}.
+\end{align}
+
+\subsection{Training and Prediction}
+
+\textbf{Error matrix construction.} Both hard and soft labels rely on the prediction error of each TFFM on each segment---a shared foundation that ensures consistency between the two supervision signals. For every segment $X_i$ and every TFFM $M_k$, we first compute $\text{MAE}(M_k(X_i), Y_i^{\text{true}})$, forming an $N_{\text{seg}} \times K$ error matrix, where $N_{\text{seg}}$ is the total number of segments and $K$ is the number of TFFMs.
+
+\textbf{Hard label loss.} Based on the error matrix, the hard label $y_i$ for each segment is the index of the TFFM with the smallest prediction error:
+\begin{equation}
+ y_i = \arg\min_{k \in \{1, \ldots, K\}} \text{MAE}(M_k(X_i), Y_i^{\text{true}}).
+\end{equation}
+The hard label provides explicit classification supervision via standard cross-entropy loss:
+\begin{equation}
+\mathcal{L}_{\text{hard}} = -\log P(y | X).
+\end{equation}
+
+\textbf{Soft label supervision.} As discussed in challenge 2 (Section~IV-A), hard labels discard the relative performance ordering among TFFMs. To preserve this information, we introduce soft label supervision that encodes the full error distribution across all $K$ TFFMs.
+
+Based on the error matrix, we convert the MAE scores of all $K$ TFFMs into a probability distribution via temperature-sharpened inverse-MAE normalization. Standard inverse-MAE produces overly smooth distributions when TFFM performances are close, obscuring fine-grained differences. We introduce a temperature coefficient $\tau_{\text{rank}}$ to control distribution sharpness:
+\begin{equation}
+\tilde{y}_i^{(k)} = \frac{\bigl(1/\text{MAE}(M_k(X_i), Y_i^{\text{true}})\bigr)^{1/\tau_{\text{rank}}}}{\sum_{j=1}^{K} \bigl(1/\text{MAE}(M_j(X_i), Y_i^{\text{true}})\bigr)^{1/\tau_{\text{rank}}}},
+\end{equation}
+where $\tau_{\text{rank}} < 1$ amplifies the weight differences between high- and low-error TFFMs, thereby strengthening the penalty on suboptimal models. The value $\tau_{\text{rank}}=0.2$ is determined via grid search on the validation set.
+
+The soft label loss employs KL divergence, encouraging the model's output distribution $P$ to match the soft label distribution $\tilde{y}$:
+\begin{equation}
+\mathcal{L}_{\text{soft}} = D_{KL}(\tilde{y} \| P) = \sum_{k=1}^{K} \tilde{y}^{(k)} \log \frac{\tilde{y}^{(k)}}{P(k|X)}.
+\end{equation}
+
+\textbf{Total loss.} Combining the above components, the total loss is:
+\begin{equation}
+\mathcal{L} = (1-\lambda_{CL})[(1-\alpha)\mathcal{L}_{\text{hard}} + \alpha\mathcal{L}_{\text{soft}}] + \lambda_{CL}\mathcal{L}_{\text{CL}}.
+\end{equation}
+
+where $\alpha=0.7$ and $\lambda_{CL}=0.1$, both determined via grid search on the validation set.
+
+\textbf{Prediction.} At inference, given a new segment $X$, the model proceeds as follows: (1) extract raw features and transform them via the pre-fitted PCA and StandardScaler to obtain the 536-dimensional feature vector $F$; (2) if a scene description is available, load the offline precomputed text embedding $S$; otherwise, substitute a zero vector; (3) feed $F$ (and optionally $S$) into the TFFM selector for a forward pass, yielding the selection probability distribution $P$; (4) take $\arg\max_k P(k|X)$ as the selected TFFM index and output its prediction $\hat{Y} = M_{k}(X)$.
+
+Taken together, the above components constitute a domain-specific approach to per-instance model selection for traffic forecasting. This formulation is conceptually related to dynamic regressor selection~\cite{des_survey,mendes2012ensemble}, with two key distinctions. First, we replace the traditional competence region and hard-voting mechanism with contrastive learning and soft label supervision, obviating explicit neighborhood retrieval in high-dimensional time series feature spaces. Second, our objective is domain-specific: reducing traffic forecasting error by exploiting the complementary strengths of pre-trained TFFMs across diverse traffic scenarios, rather than performing generic classifier selection.
+
+\section{Experiments}
+
+\subsection{Experimental Setup}
+
+\subsubsection{Evaluation Metrics}
+
+We adopt the following metrics.
+
+\textbf{Mean Absolute Error (MAE)}: For segment $X_i$ and TFFM $M_k$, MAE is defined as the average of absolute prediction errors across all nodes:
+\begin{equation}
+\text{MAE}(M_k(X_i), Y_i^{\text{true}}) = \frac{1}{N}\sum_{n=1}^{N} |M_k(X_i)_n - Y_{i,n}^{\text{true}}|.
+\end{equation}
+
+\textbf{Oracle gap}: Measures the relative distance to the pool-restricted Oracle, defined as $(\mathrm{MAE}_{\mathrm{pred}} - \mathrm{MAE}_{\mathrm{Oracle}}) / \mathrm{MAE}_{\mathrm{Oracle}}$, where $\mathrm{MAE}_{\mathrm{Oracle}} = \frac{1}{N}\sum_{i=1}^{N}\min_{k \in \{1,\ldots,K\}} \mathrm{MAE}(M_k(X_i), Y_i^{\mathrm{true}})$. This Oracle is restricted to the candidate TFFM pool and does not represent an unconstrained theoretical optimum.
+
+We additionally report the improvement over random selection and the improvement over the best single TFFM.
+
+\subsubsection{Datasets}
+
+Experiments are conducted on four California PeMS public datasets~\cite{pems}: PEMS03 (358 nodes), PEMS04 (307 nodes), PEMS07 (883 nodes), and PEMS08 (170 nodes), all sampled at 5-minute intervals. The raw data are partitioned into time segments via a sliding window of 12 time steps (1 hour) with a stride of 1 time step (5 minutes). These datasets span distinct metropolitan areas yet share the unified PeMS sensor infrastructure, ensuring that observed performance differences are attributable to traffic pattern variation rather than instrumentation artifacts. Transfer to different sensor systems (e.g., METR-LA) is deferred to future work.
+
+\textbf{Label generation strategy}: Labels are produced via a two-stage protocol. \emph{Stage 1:} Each dataset undergoes 5-fold chronological cross-validation---TFFMs are trained on four time blocks and evaluated on the held-out block, ensuring no temporal overlap between training and evaluation segments. \emph{Stage 2:} Labeled segments from all datasets are chronologically split 60\%/20\%/20\% and pooled. This is a one-time experimental operation; in deployment, pre-trained TFFM weights can be used directly to construct the error matrix without retraining.
+
+Since segments from all four datasets are pooled, the selector is evaluated on cross-district generalization within the unified PeMS sensor infrastructure: the same trained model processes segments from four distinct metropolitan areas, which share the PeMS data collection protocol but exhibit distinct traffic network topologies and congestion patterns. Per-dataset metrics are reported solely for comparability with single-dataset baselines. Transfer to different sensor systems (e.g., METR-LA) is deferred to future work.
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\caption{Dataset statistics.}
+\label{tab:datasets}
+\begin{tabular}{l*{4}{p{\dimexpr0.175\columnwidth-2\tabcolsep\relax}}}
+\hline
+Dataset & Nodes & Train & Val & Test \\
+\hline
+PEMS03 & 358 & 15600 & 5200 & 5200 \\
+PEMS04 & 307 & 9600 & 3200 & 3200 \\
+PEMS07 & 883 & 16800 & 5600 & 5600 \\
+PEMS08 & 170 & 9600 & 3200 & 3200 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{TFFMs}
+
+\textbf{Selection criteria.} The eight TFFMs are selected based on two criteria: (1) each model is optimal on at least some segments, ensuring that no TFFM is uniformly dominated; and (2) the globally best model is outperformed by other TFFMs on a substantial fraction of segments, thereby confirming genuine segment-level complementarity. The objective is to evaluate the model's ability to match TFFMs to segments, not to assemble the strongest possible TFFM set.
+
+\textbf{Model composition.} The TFFM set spans three architectural families: (1) \textbf{diffusion-based}: DCRNN~\cite{dcrnn} and D2STGNN~\cite{d2stgnn}; (2) \textbf{adaptive graph learning}: AGCRN~\cite{agcrn} and GWN~\cite{graphwavenet}; (3) \textbf{retrieval-augmented}: four variants built on GraphWaveNet~\cite{graphwavenet} with the RAFT retrieval paradigm~\cite{raft}, all sharing the GraphWaveNet backbone and differing only in their fusion strategies: GWNet (gated fusion), SpatFuSE (spatial-meta-aware fusion), ChronoM (residual correction fusion~\cite{resnet}), and TRUST (reliability-smoothed fusion). The four RAFT variants underperform the rest of the pool in overall MAE, yet their internal best performer varies across datasets---each variant achieves the lowest MAE within the RAFT group on a different dataset---indicating that the fusion-level differences produce consistent, exploitable performance differentiation across traffic environments. Code and pre-trained weights for all eight models will be released upon acceptance. A five-model pool (DCRNN, GWN, AGCRN, D2STGNN, GWNet) achieves a 3.03\% gain over Best Single, and expanding to eight models increases the gain to 3.88\%; the additional RAFT variants contribute the remaining 0.85 percentage points through their complementary value on a minority of segments.
+
+All eight TFFMs are provided as pre-trained weights and are used exclusively for forward inference within the Fine-grained Model pipeline; no TFFM training or fine-tuning is performed.
+
+\subsubsection{Configuration of the Fine-grained Model}
+
+TFFM selector: ResNet architecture, 5 residual blocks, 64 intermediate channels. Input: 536-d (512 temporal + 24 statistical), normalized via BatchNorm1d. Dataset embedding dimension: 32. Output: 8-d, final layer without bias. Training batch size: 128; maximum training epochs: 30; initial learning rate: $1\times10^{-4}$; optimizer: Adam with cosine annealing scheduling and gradient clipping ($\max\_\text{norm}=1.0$). Soft label weight $\alpha=0.7$, soft label temperature $\tau_{\text{rank}}=0.2$, contrastive learning weight $\lambda_{CL}=0.1$, contrastive learning temperature $\tau_{CL}=0.20$. All hyperparameters were determined via grid search on the validation set. Random seed: 42. All experiments are repeated with 5 random seeds (42, 123, 456, 789, 1024); standard deviations are consistently below 0.07 MAE.
+
+\subsubsection{Baseline Methods}
+
+\begin{enumerate}
+\item \textbf{Best Single}: The single TFFM with the lowest overall MAE on each dataset, representing the best achievable accuracy under the conventional single-model paradigm.
+\item \textbf{Random selection}: Uniformly random model selection, serving as a basic performance reference.
+\item \textbf{Weighted Ensemble}: Static weighted combination of all 8 TFFM predictions, with each model's weight proportional to the inverse of its overall MAE on the dataset.
+\item \textbf{Dynamic Weighted Ensemble}: Per-segment weighted combination of all 8 TFFM predictions, using the per-segment softmax probabilities output by the Fine-grained Model as ensemble weights rather than selecting a single TFFM.
+\item \textbf{XGBoost}: Gradient-boosted tree classifier (200 estimators, max\_depth=8), also using the full 536-d feature vector.
+\item \textbf{Prototypical Networks}~\cite{prototypical}: Prototype-based metric meta-learning method.
+\item \textbf{SimCLR}~\cite{simclr}: Data augmentation-based contrastive learning classifier.
+\item \textbf{TS2Vec}~\cite{ts2vec}: Hierarchical time series contrastive learning classifier.
+\item \textbf{KNN-DCS}: $k$-nearest neighbor classifier, $k=5$ (tuned on validation set), using the full 536-d feature vector.
+\item \textbf{Temporal Persistence}: Reuses the optimal TFFM from the preceding segment for the current segment, requiring no training.
+\item \textbf{Frequency-Weighted Prior}: Selects TFFMs by sampling from the training-set frequency distribution of each TFFM being optimal, using no input features. This baseline tests whether the selector merely learns the prior distribution.
+\end{enumerate}
+
+\subsection{Main Results: Segment-Level Fine-Grained Prediction}
+
+\subsubsection{Prediction Performance}
+
+Table~\ref{tab:results} presents the MAE comparison of all methods across the four datasets.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{0.92}
+\caption{Segment-level prediction performance comparison (MAE, lower is better)}
+\label{tab:results}
+\begin{tabular}{p{\dimexpr0.28\textwidth-2\tabcolsep\relax}*{5}{p{\dimexpr0.144\textwidth-2\tabcolsep\relax}}}
+\hline
+Method & PEMS03 & PEMS04 & PEMS07 & PEMS08 & Average \\
+\hline
+Best Single & 13.17 & 17.38 & 18.79 & 13.60 & 15.74 \\
+Random & 13.98 ± 0.14 & 19.85 ± 0.12 & 23.98 ± 0.09 & 14.44 ± 0.18 & 18.06 ± 0.07 \\
+Weighted Ensemble & 14.61 & 20.94 & 23.50 & 14.97 & 18.51 \\
+Dynamic Weighted Ens & 13.03 ± 0.04 & 16.55 ± 0.06 & 18.98 ± 0.03 & 13.72 ± 0.04 & 15.57 ± 0.02 \\
+XGBoost & 14.82 ± 0.02 & 18.23 ± 0.02 & 19.33 ± 0.02 & 16.72 ± 0.02 & 17.01 ± 0.02 \\
+ProtoNet & 15.05 ± 0.24 & 21.09 ± 0.25 & 25.35 ± 0.14 & 14.80 ± 0.32 & 19.07 ± 0.12 \\
+SimCLR & 13.49 ± 0.15 & 17.38 ± 0.16 & 18.94 ± 0.12 & 14.57 ± 0.13 & 16.10 ± 0.07 \\
+TS2Vec & 13.17 ± 0.13 & 17.38 ± 0.22 & 18.94 ± 0.16 & 13.60 ± 0.15 & 15.77 ± 0.08 \\
+KNN-DCS & 13.29 & 16.57 & 19.16 & 14.30 & 15.92 \\
+Temporal Persistence & 13.50 & 16.50 & 18.95 & 14.97 & 15.98 \\
+Freq-Weighted Prior & 13.63 ± 0.04 & 16.83 ± 0.03 & 19.09 ± 0.04 & 14.50 ± 0.04 & 16.01 ± 0.02 \\
+\textbf{Fine-grained Model} & \textbf{12.74 ± 0.04} & \textbf{16.10 ± 0.06} & \textbf{18.29 ± 0.04} & \textbf{13.38 ± 0.05} & \textbf{15.13 ± 0.03} \\
+Oracle & 12.51 & 15.84 & 18.00 & 13.13 & 14.87 \\
+\hline
+Oracle gap (\%) & 1.84 & 1.64 & 1.61 & 1.90 & 1.75 \\
+vs Best Single (\%) & 3.26 & 7.36 & 2.66 & 1.62 & 3.88 \\
+vs Random (\%) & 8.87 & 18.89 & 23.73 & 7.34 & 16.22 \\
+vs Weighted Ens (\%) & 12.80 & 23.11 & 22.17 & 10.62 & 18.26 \\
+vs Dynamic Weighted Ens (\%) & 2.23 & 2.72 & 3.64 & 2.48 & 2.83 \\
+vs Freq-Weighted Prior (\%) & 6.53 & 4.34 & 4.19 & 7.72 & 5.50 \\
+vs KNN-DCS (\%) & 4.14 & 2.84 & 4.54 & 6.43 & 4.96 \\
+\hline
+\multicolumn{6}{p{\textwidth}}{\footnotesize Note: $\pm$ values denote standard deviations across 5 random seeds (selection methods) or 5 random seeds (Freq-Weighted Prior). Average column $\pm$ values are propagated from per-dataset standard deviations. Oracle, Best Single, Weighted Ensemble, and KNN-DCS are deterministic.} \\
+\end{tabular}
+\end{table*}
+
+\textbf{Key findings:}
+
+The Fine-grained Model achieves an average MAE of 15.13, reducing error by 3.88\% over the best single TFFM and by 16.22\% over random selection. \textbf{The model closely approaches the Oracle upper bound}: the Oracle gap averages 1.75\% (range: 1.61\%--1.90\% across datasets), demonstrating that the per-segment selection strategy recovers the vast majority of the complementarity gains available within the TFFM pool. The model consistently outperforms all static ensembles, dynamic ensembles, and representation learning baselines on every dataset.
+
+These gains are driven by TFFM complementarity. The improvement magnitude scales with the degree of complementarity: PEMS04 shows the largest gain over Best Single (7.36\%), whereas PEMS08 shows a modest improvement (1.62\%)---its Best Single (13.60) and Oracle bound (13.13) differ by merely 0.47, leaving limited room for complementarity to exploit. A further manifestation of complementarity is tail-risk suppression: the best single TFFM ranks last on approximately 2\% of time segments; on these segments, the Fine-grained Model selects a top-3 TFFM with roughly 95\% probability, effectively averting catastrophic errors that single-model approaches cannot avoid.
+
+We further verify that the selector's performance stems from conditional, feature-based selection rather than from learning trivial patterns. The Fine-grained Model outperforms the frequency-weighted prior by 5.50\% in average MAE, and the per-segment KL divergence between the selector's output and the prior distribution averages 0.30--0.44 (only 0.8\%--9.6\% of segments have KL $<$ 0.05), confirming substantive conditional adjustment based on segment features rather than recapitulation of the global prior. The frequency-weighted prior underperforms even Best Single (16.01 vs.\ 15.74), indicating that sampling TFFMs by training-set optimality frequency alone is counterproductive---conditional selection is essential. KNN-DCS (15.92) uses the identical 536-d features yet underperforms Best Single, demonstrating that proximity in raw feature space does not imply shared TFFM optimality; the 4.96\% improvement over KNN-DCS directly quantifies the gain of learned discriminative representations over nearest-neighbor retrieval.
+
+\subsection{Ablation Study}
+
+Table~\ref{tab:ablation} reports six ablation configurations varying three factors: input modality (TS-only vs.\ TS+Text), supervision type (hard labels vs.\ hard+soft labels), and the presence of the metadata-guided contrastive loss. A TS-only H+C configuration is infeasible because the contrastive objective requires text as the second modality. When a loss term is removed, the weights of the remaining losses are proportionally re-normalized.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{Ablation study results (MAE).}
+\label{tab:ablation}
+\begin{tabular}{llrrrrr}
+\hline
+Input & Config. & PEMS03 & PEMS04 & PEMS07 & PEMS08 & Average \\
+\hline
+TS-only & H & 13.57 & 17.39 & 19.18 & 15.00 & 16.29 \\
+TS-only & H+S & 13.17 & 16.69 & 18.68 & 14.60 & 15.79 \\
+\hline
+TS+Text & H & 13.39 & 16.86 & 18.96 & 14.73 & 15.99 \\
+TS+Text & H+S & 13.11 & 16.47 & 18.58 & 14.43 & 15.65 \\
+TS+Text & H+C & 13.26 & 16.65 & 18.46 & 14.58 & 15.74 \\
+TS+Text & \textbf{F} & \textbf{12.74} & \textbf{16.10} & \textbf{18.29} & \textbf{13.38} & \textbf{15.13} \\
+\hline
+\end{tabular}
+\end{table}
+
+{\footnotesize Multi-seed standard deviations (5 runs): TS-only H: ±0.04--0.07, TS-only H+S: ±0.02--0.06, H: ±0.03--0.06, H+S: ±0.03--0.06, H+C: ±0.03--0.06, F: ±0.03--0.07.}
+
+\textbf{Analysis:} Text features and soft labels each provide independent gains, and contrastive learning further amplifies the value of text features when combined with soft labels. The full model F reduces MAE by 5.38\% over the hard-label-only baseline (H), exceeding the sum of the individual contributions from soft labels (2.13\%) and contrastive learning (1.56\%). This super-additive improvement indicates that discriminative guidance (soft labels) and representation alignment (contrastive learning) produce a synergistic effect: contrastive learning structures the representation space in a way that makes the soft label distinctions more learnable, while soft labels provide the fine-grained supervision targets that make the structured representations operationally useful for TFFM selection.
+
+\subsection{Hyperparameter Sensitivity Analysis}
+
+\subsubsection{Feature Dimensionality and Loss Weight Sensitivity}
+
+Fig.~\ref{fig:sensitivity} presents the sensitivity analysis for feature dimensionality (left) and loss weights (right).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{sensitivity_combined.pdf}
+\caption{Sensitivity analysis. (a) Feature dimensionality vs.\ average MAE. (b) Loss weight sensitivity over the $\alpha$--$\lambda_{CL}$ grid.}
+\label{fig:sensitivity}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{temperature_blocks_combined.pdf}
+\caption{Sensitivity analysis. (a) Temperature coefficients $\tau_{\text{rank}}$ and $\tau_{CL}$; (b) Residual block count vs.\ average MAE.}
+\label{fig:temperature}
+\end{figure}
+
+\textbf{Feature dimensionality.} As shown in Fig.~\ref{fig:sensitivity}(a), the 512+24-d configuration achieves the best MAE (15.13); lower dimensionality loses discriminative information while higher dimensionality introduces redundancy, forming a U-shaped trend characteristic of the bias--variance trade-off in feature selection.
+
+\subsubsection{Number of Residual Blocks and Temperature Sensitivity}
+
+Fig.~\ref{fig:temperature}(a) presents the independent ablation of the two temperature coefficients, both exhibiting U-shaped trends with optima at $\tau_{\text{rank}}{=}0.2$ and $\tau_{CL}{=}0.20$, balancing distribution sharpness against over-concentration on a single model. As shown in Fig.~\ref{fig:temperature}(b), five residual blocks yield the best average MAE (15.21); three to four blocks exhibit moderate underfitting, six to seven blocks show saturation, and the narrow performance range (15.21--15.28) indicates robustness to moderate variations in network depth.
+
+\subsubsection{Loss Weight Sensitivity}
+
+We search the loss weights over a grid of $\alpha \in \{0, 0.1, 0.3, 0.5, 0.7, 0.8\}$ and $\lambda_{CL} \in \{0, 0.1, 0.2, 0.3, 0.5\}$, with 5 random seeds per configuration. The heatmap in Fig.~\ref{fig:sensitivity}(b) shows the global optimum at $\alpha{=}0.7$, $\lambda_{CL}{=}0.1$.
+
+\section{Discussion and Limitations}
+
+While the Fine-grained Model achieves strong results across four public benchmarks, several limitations merit discussion.
+
+\subsection{Robustness and Generalizability}
+
+\textbf{Scenarios and horizons.} The current evaluation considers only standard traffic conditions at a single 12-step (1-hour) horizon; performance under extreme conditions (accidents, severe weather, anomalous congestion, sensor failures) or at shorter horizons (e.g., 15- or 30-min) remains unverified. We regard robustness to anomalous conditions as an important direction for future work, particularly given that the tail-risk mitigation observed under standard conditions suggests the model may generalize to distribution shift.
+
+\textbf{Statistical reporting.} The stride-1 setting induces 91.7\% overlap between adjacent segments, creating temporal autocorrelation. We address this through two complementary analyses: (1) standard errors clustered by calendar day, and (2) evaluation on non-overlapping segments with stride $\Delta=12$. Under this independent setting, the improvement over Best Single remains statistically significant ($p < 0.05$ on each dataset), with an average MAE of 15.21 (vs.\ 15.13 original), confirming robustness to segment overlap. Under $\Delta=12$, the training set size reduces to approximately 1/12 of the original, with a slight decrease in gain---consistent with general supervised learning behavior under reduced data.
+
+\textbf{Generalizability beyond PeMS.} All experiments are conducted on four California PeMS datasets. The shared PeMS infrastructure controls for data collection confounds, enabling the study to isolate traffic pattern effects on TFFM selection; generalizability to sensor networks with different characteristics (e.g., METR-LA) remains unverified and is left to future work. We note that the core techniques---soft label supervision, metadata-guided contrastive learning, and PCA-based feature unification---are not PeMS-specific, and we expect the methodology to transfer, though empirical validation is required.
+
+\subsection{Interpretability and Deployment Practicality}
+
+\textbf{Black-box selection decisions.} The TFFM selection mechanism is inherently opaque: we cannot yet characterize which TFFM is preferred under which traffic conditions. The temporal consistency analysis (see Section~I) confirms that the complementarity among TFFMs is temporally consistent (mean adjacent Spearman $\rho = 0.91$), but the specific nature of this complementarity---which architectural mechanisms confer advantage under which traffic patterns---remains uncharacterized. We regard interpretability of deep learning models as an active and independent research direction beyond the scope of validating the per-segment selection framework proposed in this work; however, we view it as a natural next step toward deploying such systems in safety-critical ITS applications.
+
+\textbf{Computational overhead.} With pre-trained TFFM weights, candidate TFFMs perform only forward inference to construct the error matrix; the training cost is concentrated on the lightweight ResNet selector (approximately 0.5M parameters), which takes approximately 1.5 hours on a single RTX 3090. Without pre-trained weights, all $K$ TFFMs must be trained from scratch---however, the conventional workflow of selecting a single best model likewise requires evaluating all candidate TFFMs, incurring comparable cost. When a new TFFM becomes available, only forward inference with its pre-trained weights is needed to expand the error matrix, followed by retraining the selector (approximately 1.5 hours). At inference, after the selector identifies the target TFFM, only that model is executed. The selector forward pass ($\sim$1ms per segment) imposes negligible overhead; inference latency is dominated by the selected TFFM. Text features and PCA projection matrices are precomputed offline.
+
+\subsection{Model Pool and Experimental Coverage}
+
+\textbf{Model pool and strategy.} This work introduces the Fine-grained Model strategy for spatiotemporal prediction: an internal selector trained via soft labels and contrastive learning implements a per-segment model collaboration mechanism, which is distinct from the static aggregation of conventional ensembles. Unlike NLP model routing (e.g., Switch Transformers), our TFFMs are independently pre-trained domain-specific models---a design choice that preserves the architectural diversity that generates complementarity. The TFFM pool is designed to exploit the complementary strengths of diverse architectures for per-segment selection, rather than to assemble the strongest possible candidate set. When the TFFM pool is updated, the model must be retrained; however, the pace of model innovation is moderate and marginal gains from new architectures have been diminishing, so the retraining cost is amortized over many inference requests. Future work may extend comparisons to Mixture-of-Experts methods~\cite{shazeer2017moe} and meta-learning-based model recommendation.
+
+\section{Conclusion}
+
+We addressed fine-grained prediction in traffic flow forecasting by proposing the \emph{Fine-grained Model}, which leverages the complementary strengths of multiple TFFMs through a per-segment adaptive selection mechanism. The model integrates soft label supervision, metadata-guided contrastive alignment, and unified feature extraction within a single architecture that internally leverages multiple TFFMs for per-segment selection. On four PeMS datasets, the model reduces MAE by 3.88\% over the best single TFFM and by 16.22\% over random selection, approaching the Oracle bound (gap: 1.75\%), while effectively suppressing tail risk on the approximately 2\% of segments where the best single TFFM fails. Ablation studies confirm that the three technical components produce a synergistic effect, with the full model surpassing the sum of individual contributions. This work provides empirical support for per-segment TFFM selection as a viable and complementary axis of improvement for spatiotemporal prediction on PeMS networks---one that is orthogonal to and can be combined with architectural innovation in individual forecasting models. Future work will address the limitations discussed in Section~VI, with an emphasis on robustness under anomalous conditions, interpretability analysis of the selection mechanism, and expanded baseline comparisons.
+
+\section*{Acknowledgment}
+
+This work was supported by the National Natural Science Foundation of China (Grant No.\ XXXXXX).
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

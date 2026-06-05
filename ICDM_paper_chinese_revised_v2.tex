@@ -1,0 +1,458 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+
+% ---------------------
+% 中文支持
+% ---------------------
+\usepackage[fontset=none]{ctex}
+\setCJKmainfont{SimSun}
+\setCJKsansfont{SimHei}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+\begin{document}
+
+\title{A Fine-grained Model via Soft Labels and Contrastive Learning\\for Traffic Flow Forecasting}
+
+\author{
+\IEEEauthorblockN{张三}
+\IEEEauthorblockA{
+单位信息\\
+城市, 国家\\
+邮箱
+}
+\and
+\IEEEauthorblockN{李四}
+\IEEEauthorblockA{
+单位信息\\
+城市, 国家\\
+邮箱
+}
+\and
+\IEEEauthorblockN{王五}
+\IEEEauthorblockA{
+单位信息\\
+城市, 国家\\
+邮箱
+}
+}
+
+\maketitle
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{architecture.pdf}
+\caption{细粒度模型的整体框架。}
+\label{fig:architecture}
+\end{figure*}
+
+\begin{abstract}
+交通流量预测模型（TFFM）在不同场景下性能差异显著：即便是当前最优模型，在一种场景下表现出色，在另一种场景下也可能表现不佳。针对该问题，本文提出\emph{细粒度模型（Fine-grained Model）}，将任务从训练单一最佳模型重新定义为利用多TFFM的互补优势：给定预训练TFFM池，细粒度模型为每个时间片段自适应选择最合适的TFFM进行预测。模型集成三个技术组件：(i) 通过逆MAE归一化编码模型间细粒度性能关系的软标签监督；(ii) 将时序表示与场景描述对齐的元数据引导对比学习，避免手工数据增强破坏交通语义；(iii) 基于PCA降维的统一特征提取流程，适配异构节点规模的数据集。
+
+在四个公开交通数据集（节点规模170--883）上的实验表明：细粒度模型相比最佳单TFFM的MAE降低3.88\%，相比随机选择降低16.22\%，Oracle差距为1.75\%。此外，最佳单TFFM在约2\%的时间片段上排名末位；在这些片段上，细粒度模型以约95\%的概率选出top-3 TFFM，显著抑制了灾难性预测误差。消融实验验证了各组件均贡献互补增益，且三项技术之间存在协同效应。
+\end{abstract}
+
+\begin{IEEEkeywords}
+细粒度预测，软标签，对比学习，交通预测，TFFM选择
+\end{IEEEkeywords}
+
+\section{引言}
+
+交通流量预测是智能交通系统（ITS）的核心任务，直接影响交通管控、拥堵预警与路径规划。短时预测对精度高度敏感：微小误差即可导致管控决策失误，引发拥堵扩散甚至是交通事故。
+
+近年来深度学习产生了多样化的高性能预测架构，包括DCRNN~\cite{dcrnn}（扩散卷积）、GraphWaveNet~\cite{graphwavenet}（自适应邻接矩阵）、AGCRN~\cite{agcrn}（节点自适应学习）和D2STGNN~\cite{d2stgnn}（信号解耦）。这些模型从空间依赖、时序模式和动态图结构等互补视角捕捉交通动态，各有所长。然而一个关键问题尚待探索：\textbf{模型性能在不同时间片段上差异显著，不存在单一架构在所有片段上均占优。}高峰拥堵时扩散模型更擅捕捉传播，平峰时自适应图模型预测更准。
+
+一个自然的问题是：能否训练一个\emph{更强的统一模型}来覆盖所有场景？本文认为这一思路在现有架构范式下面临实质性挑战，原因有二。
+
+首先，从\emph{模型机理}看，现有架构的多样性表明其性能差异是结构性且互补的。DCRNN通过扩散卷积建模拥堵传播；AGCRN通过自适应图学习捕捉节点动态交互；D2STGNN通过信号解耦分离扩散与固有波动。各自针对\emph{不同}的交通模式——拥堵传播、节点交互、周期波动——彼此互补而非可替代。单一架构因此难以在所有场景下均达最优。
+
+其次，从\emph{实证}来看，多项基准研究~\cite{traffic_benchmark,traffic_survey}已观察到不同TFFM在不同时段和交通条件下的性能排名并不稳定。在本文构建的预训练TFFM池内，最佳单TFFM与Oracle理论上界之间存在\emph{不可忽视的差距}——该差距正是逐段选择策略的可回收空间。以PEMS04为例，最佳单TFFM与Oracle上界的MAE差距为1.54，表明约8.9\%的预测误差可通过逐段切换模型回收。在多个数据集上，全局最优模型仅在不到一半的片段中真正最优，且TFFM性能排序在相邻时段高度一致（Spearman $\rho = 0.91$），验证了池内模型间互补性具有时序一致性。
+
+基于以上观察，本文采取\emph{互补性}策略：构建\emph{细粒度模型（Fine-grained Model）}，通过学习动态选择机制在不同交通条件下自适应选择最合适的TFFM——区别于传统集成方法的静态加权。主要贡献如下：
+
+\begin{enumerate}
+\item \textbf{问题重定义}：将任务从训练更强的单一TFFM重新定义为逐时间片段的TFFM选择，利用多个预训练模型的互补优势，克服单一架构无法在所有时间片段上均占优的内在局限。
+
+\item \textbf{系统集成}：将三项现有技术——逆MAE软标签监督、元数据引导对比学习和PCA统一特征提取——集成为一个可工作的pipeline，解决跨异构节点规模数据集的TFFM选择问题。候选TFFM全部复用预训练权重，仅需训练轻量级选择器（约0.5M参数），显著降低计算开销。
+
+\item \textbf{跨区域数据联合训练}：通过将四个公开交通数据集（覆盖不同都市区，节点规模170--883）的训练时间片段联合池化，细粒度模型得以从比任一单一数据集更丰富且更多样的交通模式中学习时间片段与TFFM的映射关系，从而获得更强的泛化能力。
+
+\item \textbf{实证发现}：在四个公开交通数据集上，细粒度模型的预测性能超越每一个单一TFFM，接近Oracle理论上界（差距仅1.75\%）；验证了TFFM跨片段互补性具有时序一致性而非随机噪声（相邻片段Spearman $\rho = 0.91$，最优模型持续性66.5\%--85.3\%）。此外，最佳单TFFM在约2\%的片段上排名末位；在这些片段上，细粒度模型以约95\%的概率选出top-3 TFFM，有效抑制了尾部风险。
+\end{enumerate}
+
+\section{相关工作}
+
+交通流量预测与时间序列表示学习是数据挖掘与智能交通领域的重要研究方向。与本文密切相关的工作主要包括交通流量预测模型和时间序列对比学习两个方面。
+
+\subsection{交通流量预测模型}
+
+交通流量预测方法经历了从传统统计模型到深度学习模型的演进，图神经网络（GNN）已成为主导框架。代表性工作包括DCRNN~\cite{dcrnn}（扩散卷积）、GraphWaveNet~\cite{graphwavenet}（自适应邻接矩阵）、AGCRN~\cite{agcrn}（节点自适应学习）、D2STGNN~\cite{d2stgnn}（信号解耦）、STGCN~\cite{stgcn}（时空图卷积）、STFGNN~\cite{stfgnn}（时空融合图网络）、STGODE~\cite{stgode}（图神经常微分方程）和MegaCRN~\cite{megacrn}（元图卷积）。此外，基于注意力机制的ASTGCN~\cite{astgcn}和Transformer架构的方法~\cite{traffic_transformer,sttn}也取得了有竞争力的效果。
+
+尽管模型种类丰富，现有研究主要关注于提出新的\emph{单一}预测模型。多项基准评测和综述研究~\cite{traffic_benchmark,traffic_survey,mtgnn}已观察到，不同模型在不同数据集、时段和交通条件下的性能差异显著，不存在某一架构在所有场景下始终保持最优——这意味着除了设计更强的单一模型，还可\emph{学习利用多个现有模型的互补优势}进行细粒度TFFM选择。实现这一方向的自然途径是逐实例模型选择，即动态分类器/回归器选择（DCS/DRS）。DCS方法如KNORA和META-DES~\cite{des_survey}通过定义基模型的能力区域并结合近邻硬投票进行选择~\cite{mendes2012ensemble}。本文细粒度模型属于DCS范式，但以对比学习和软标签监督替代能力区域与硬投票，免除了在高维特征空间中定义显式近邻的需求。MoE路由~\cite{shazeer2017moe}通过门控网络将输入分配至专家子网络，本文选择器与之共享路由思想，区别在于候选模型为独立预训练的领域架构而非联合优化的专家模块，保留了驱动互补性的架构多样性。
+
+\subsection{时间序列表示学习与对比学习}
+
+对比学习由SimCLR~\cite{simclr}在视觉领域开创，近年来被广泛应用于时间序列分析。TS2Vec~\cite{ts2vec}提出层次化对比学习，覆盖分类、预测和异常检测。TNC~\cite{tnc}利用时间邻域相似性进行无监督表示。TS-TCC~\cite{tstcc}采用时序和上下文双重对比。CoST~\cite{cost}在时域和频域进行双通道对比学习。Zhang等人~\cite{ts_contrastive}提供了全面的综述。
+
+现有方法依赖手工增强构造正样本对，这一从视觉继承的做法不适合交通时序数据：随机掩码或置换可能抹除突然的流量激增和拥堵起始等关键信号。本文转而采用元数据引导对比学习：每个片段的时间序列特征与其结构化场景描述构成正样本对，利用天然配对的多模态元数据学习判别性表示，同时避免增强诱导的语义损坏。据我们所知，这是元数据引导对比学习首次应用于TFFM选择。
+
+
+\section{问题定义}
+
+\subsection{符号与定义}
+
+\begin{definition}
+\textbf{交通网络。} 交通网络建模为有向加权图 $\mathcal{G} = (\mathcal{V}, \mathcal{E}, \mathbf{A})$，其中 $\mathcal{V} = \{v_1, \ldots, v_N\}$ 为 $N$ 个节点组成的集合，节点代表交通传感器或道路路口；$\mathcal{E} \subseteq \mathcal{V} \times \mathcal{V}$ 为有向边集合，代表道路路段；$\mathbf{A} \in \mathbb{R}^{N \times N}$ 为邻接矩阵，编码节点间连接关系。若 $v_i$ 与 $v_j$ 之间存在有向边，则 $\mathbf{A}_{ij} > 0$，否则 $\mathbf{A}_{ij} = 0$。
+\end{definition}
+
+\begin{definition}
+\textbf{交通流张量。} 交通流表示为张量 $\mathbf{X} = [\mathbf{X}_{t-T+1}, \ldots, \mathbf{X}_t] \in \mathbb{R}^{T \times N \times F}$。其中 $T$ 为历史时间步数，$N$ 为传感器节点数（本文数据集中为 170--883），$F$ 为交通流特征数（如流量、速度、占有率）。本文数据集中 $F = 1$。$\mathbf{X}_{t,i,f}$ 表示时刻 $t$、节点 $i$ 的第 $f$ 个特征值。
+\end{definition}
+
+\begin{definition}
+\textbf{时间片段。} 原始交通时序数据通过滑动窗口划分为连续重叠的\emph{时间片段}，窗口长度 $T = 12$ 个时间步（1小时），滑动步长 $\Delta = 1$ 个时间步（5分钟）。每个片段含12个步长，对应1小时历史数据，预测目标为未来12个步长（即后续1小时）。相邻片段因步长为1而重叠11个步长：例如，1:00--2:00为一个片段，滑动一步后1:05--2:05为下一个片段。每个片段记为 $X_i \in \mathbb{R}^{T \times N \times F}$，对应未来真实交通状态记为 $Y_i^{\text{true}} \in \mathbb{R}^{T' \times N \times F}$，其中 $T=12$、$T'=12$。
+\end{definition}
+
+\subsection{问题形式化}
+
+给定历史交通流观测值 $\mathbf{X}$ 和路网结构 $\mathcal{G}$，交通流预测的目标是学习映射函数 $\mathcal{F}$，使其输出的未来交通流 $\hat{\mathbf{Y}} = [\mathbf{X}_{t+1}, \ldots, \mathbf{X}_{t+T'}] \in \mathbb{R}^{T' \times N \times F}$ 尽可能接近真实值 $\mathbf{Y}$：
+\begin{equation}
+\hat{\mathbf{Y}} = \mathcal{F}(\mathbf{X}, \mathcal{G}).
+\end{equation}
+
+\section{方法}
+
+如第I节所述，不同预测模型在不同时间片段上各有所长，没有一个模型在所有时间片段上同时最优。基于这一观察，本节给出细粒度模型的具体设计。
+
+每个时间片段 $X_i \in \mathbb{R}^{T \times N \times F}$（见定义3）作为模型输入。给定 $K$ 个预训练TFFM $\mathcal{M} = \{M_1, \ldots, M_K\}$，对于片段 $X_i$ 的\emph{理想选择}是使预测值最接近未来真实交通状态 $Y_i^{\text{true}} \in \mathbb{R}^{T' \times N \times F}$ 的TFFM：
+\begin{equation}
+k^*(X_i) = \arg\min_{k \in \{1, \ldots, K\}} \text{MAE}(M_k(X_i), Y_i^{\text{true}}).
+\end{equation}
+然而，该理想选择器需要已知真实值 $Y_i^{\text{true}}$，推理时无法获得。为此，本文学习一个近似的选择函数 $f_\theta: \mathbb{R}^{T \times N \times F} \to \{1, \ldots, K\}$，由一个轻量级神经网络（\emph{选择器}，约0.5M参数）参数化，其前向传播直接从输入时间片段预测最合适的TFFM。选择器的训练目标是模仿理想选择 $k^*(X_i)$，监督信号来自预计算的误差矩阵所生成的硬标签与软标签（详见第IV-E节）。推理时，选择器首先通过一次前向传播确定目标TFFM，随后仅由该TFFM执行前向传播产生最终预测 $\hat{Y}_i = M_{f_\theta(X_i)}(X_i)$。选择器前向传播仅需约1ms/片段，推理延迟由选中的TFFM主导。
+
+学习 $f_\theta$ 面临三个技术挑战。其一，异构节点规模（170--883）导致特征维度随数据集变化，无法直接输入固定维度的选择器。其二，硬标签仅保留最优TFFM索引，丢弃了模型间的相对性能差异——当两个TFFM的MAE仅差0.1时，硬标签将其简化为正确/错误二分。其三，原始时序特征的欧氏邻近性与TFFM最优性之间缺乏关联，难以支撑可靠的选择决策。以下各节逐一给出解决方案：统一特征提取与PCA对齐（挑战1）、带温度锐化的软标签监督（挑战2）、元数据引导对比对齐（挑战3）。
+
+\subsection{整体架构}
+
+架构如图 \ref{fig:architecture} 所示，包含四个模块，对应上述三个挑战。（1）统一特征提取与PCA对齐：从每个时间片段提取多类原始特征，经PCA压缩至固定536维，消除异构节点规模的影响（挑战1）。（2）软标签监督：以温度锐化逆MAE归一化将各TFFM的预测误差转化为概率分布，通过KL散度监督选择器输出，保留硬标签丢弃的模型间细粒度性能排序（挑战2）。（3）文本编码与对比对齐：以场景描述的BERT编码为正样本锚点，通过对称InfoNCE损失学习时序特征的判别性表示（挑战3）。（4）基于ResNet的TFFM选择器：融合PCA特征与文本嵌入，在硬标签交叉熵、软标签KL散度与对比损失的联合监督下输出K维TFFM选择概率分布。
+
+\subsection{统一特征提取与PCA对齐}
+
+不同交通路网的节点数量 $N$ 差异显著（170--883），而下游TFFM选择器要求固定维度输入。为应对这一挑战（第IV-A节，挑战1），本文首先从每个时间片段提取一组原始特征，再通过PCA降维映射为与节点数无关的固定维度表示。
+
+\subsubsection{原始特征提取}
+
+对每个输入片段 $X_i \in \mathbb{R}^{12 \times N}$，提取四类原始特征：\textbf{逐节点时序统计特征}（$8N$维：对每个节点的12个时间步计算均值、标准差、最大值、最小值、中位数、25\%和75\%分位数及总和）；\textbf{空间邻域特征}（$N$维：对每个节点，计算其邻接邻居在所有时间步上的流量均值）；\textbf{图谱特征}（10维：路网拉普拉斯矩阵的前10个最小特征值，反映图的全局连通性）；\textbf{时间周期特征}（24维：12维日内统计量——同一时段的历史均值——和12维周内统计量——同一星期几同一时段的历史均值——捕捉日周期和周周期；所有历史统计量均在训练集时间范围内计算，与验证集和测试集严格隔离）。
+
+上述四类特征拼接后形成原始特征向量 $F_{\text{raw}} \in \mathbb{R}^{d_N}$，维度 $d_N = 9N + 34$ 随节点数 $N$ 变化。
+
+\subsubsection{PCA降维}
+
+为将可变维度特征（各数据集节点数170--883，原始维度1,564--7,981不等）映射至固定维度以适配下游选择器，采用主成分分析（PCA）。首先对所有片段的原始特征拟合StandardScaler进行标准化，再使用IncrementalPCA将标准化特征降至512维（维度选择依据见第V-D节敏感性分析，512维在所有配置中取得最优性能）：
+\begin{equation}
+F_{\text{PCA}} = \text{PCA}_{512}\bigl(\text{StandardScaler}(F_{\text{raw}})\bigr) \in \mathbb{R}^{512}.
+\end{equation}
+
+PCA在降维同时保留主要方差结构。与直接对节点做全局池化相比，结构化特征提取配合PCA保留了拥堵位置与传播方向等空间异质性信息，这对区分TFFM在不同交通模式下的表现差异至关重要。512个主成分捕获了99.63\%--99.98\%的累积方差（原始维度1,564至7,981），信息损失可忽略。为避免数据泄露，StandardScaler和PCA仅在训练集上拟合，再应用于验证和测试集。
+
+\subsubsection{特征融合}
+
+最终特征向量为PCA特征与24维全局统计特征 $F_{\text{Stat}}$（均值、最值、分位数、峰峰值等，与节点数无关）的拼接：
+\begin{equation}
+F = [F_{\text{PCA}}; F_{\text{Stat}}] \in \mathbb{R}^{536},
+\end{equation}
+该设计与节点数量 $N$ 完全解耦：无论 $N=170$ 还是 $N=883$，输出均为固定536维向量。PCA模型和标准化器在训练前离线拟合，训练与推理期间仅执行矩阵乘法，不产生额外计算开销。
+
+\subsection{文本编码与对比对齐}
+
+每个时间片段关联一条结构化的文本场景描述，编码上下文信息：地理区域、时段类别（高峰/平峰/周末）、温度、湿度和天气状况。历史气象数据来自Open-Meteo历史天气API~\cite{openmeteo}（ERA5再分析数据结合本地气象站观测），按各数据集对应的地理坐标和时间范围独立查询。
+
+所有文本描述在训练前通过BERT离线预计算，训练与推理期间无BERT推理开销。使用预训练BERT-base-uncased模型~\cite{bert}编码场景文本描述，输出768维向量，经两层MLP（$768 \rightarrow 256 \rightarrow 536$，ReLU激活）降维至536维：
+\begin{equation}
+S = \text{MLP}_{\text{text}}(\text{BERT}(text)) \in \mathbb{R}^{536}.
+\end{equation}
+
+文本编码与对比学习在结构上紧密耦合：文本嵌入既作为多模态融合的输入，也作为对比学习的正样本锚点。在此基础上，采用元数据引导对比学习将时序特征与文本嵌入对齐，使用对称InfoNCE目标。令 $q_i = \text{MLP}_{\text{TS}}(F_i) / \|\text{MLP}_{\text{TS}}(F_i)\|_2$ 和 $k_i = S_i / \|S_i\|_2$ 为批次中片段 $i$ 的L2归一化时序和文本嵌入。每样本损失定义为：
+\begin{equation}
+\ell(u, v) = -\log\frac{\exp(u^\top v)}{\sum_{j=1}^{B}\exp(u^\top k_j)}.
+\end{equation}
+总对比损失在两种模态上对称取平均：
+\begin{equation}
+\mathcal{L}_{\text{CL}} = \frac{1}{2B}\sum_{i=1}^{B} \bigl[ \ell(q_i, k_i) + \ell(k_i, q_i) \bigr].
+\end{equation}
+
+该方法以文本模态的上下文线索（地点、时间、天气）替代手工数据增强，避免了随机掩码等操作对流量突变等关键信号的破坏。该设计与CLIP~\cite{clip}结构平行，以（时序特征，场景描述）替代（图像，文本描述）作为正样本对。
+
+\subsection{基于ResNet的TFFM选择器}
+
+TFFM选择器采用ResNet结构~\cite{resnet}，含5个残差块。选择ResNet而非Transformer或纯MLP的原因是：残差连接有助于梯度传播，适合中等深度网络，且在536维特征上的分类任务中表现稳定。输入特征首先经BatchNorm1d逐特征归一化以消除PCA特征与统计特征间的量级差异，同时引入数据集嵌入（Embedding，4$\times$32维）使模型感知不同城市的分布差异。
+
+网络结构如下：
+\begin{enumerate}
+\item \textbf{时序编码器}：5个ResNetBlock，初始通道1，中间通道64，逐步扩展以捕捉多尺度特征。
+\item \textbf{时序后处理}：TSProcessor（全连接层 $2048 \rightarrow 512 \rightarrow 536$）将编码后的时序特征映射到与文本特征相同的维度。
+\item \textbf{多模态融合}：将编码后的PCA特征、文本特征与数据集嵌入拼接：$F_{\text{fusion}} = [F^{\text{enc}}; S; D] \in \mathbb{R}^{1104}$。
+\item \textbf{选择头}：三层全连接网络 $1104 \rightarrow 512 \rightarrow 256 \rightarrow K$（最后一层无偏置），经Softmax得到TFFM选择概率分布 $P \in \mathbb{R}^{K}$。
+\end{enumerate}
+
+前向传播可表示为：
+\begin{align}
+F_{\text{norm}} &= \text{BatchNorm}(F) \in \mathbb{R}^{536}, \\
+F^{\text{enc}} &= \text{TSProcessor}(\text{ResNet}(F_{\text{norm}})) \in \mathbb{R}^{536}, \\
+F_{\text{fusion}} &= [F^{\text{enc}}; S; D] \in \mathbb{R}^{1104}, \\
+P &= \text{Softmax}(\text{FC}_{\text{no-bias}}(F_{\text{fusion}})) \in \mathbb{R}^{K}.
+\end{align}
+
+\subsection{训练与预测}
+
+\textbf{误差矩阵构造。} 标签通过5折时序交叉验证生成：每个数据集按时序等分为五个时间块，交替训练与测试，确保TFFM评估与片段所在时间段无重叠，杜绝时序泄漏。该过程为一次性实验操作；实际部署中可直接使用预训练权重推理，无需重训练候选TFFM。
+
+对于每个片段 $X_i$ 和每个TFFM $M_k$，计算 $\text{MAE}(M_k(X_i), Y_i^{\text{true}})$，汇总为 $N_{\text{seg}} \times K$ 的误差矩阵，其中 $N_{\text{seg}}$ 为片段总数。该矩阵是硬标签和软标签的共同基础。
+
+\textbf{硬标签损失。} 基于误差矩阵，每个片段的硬标签 $y_i$ 取该片段上预测误差最小的TFFM索引：
+\begin{equation}
+ y_i = \arg\min_{k \in \{1, \ldots, K\}} \text{MAE}(M_k(X_i), Y_i^{\text{true}}).
+\end{equation}
+硬标签提供明确的分类监督，采用标准交叉熵损失：
+\begin{equation}
+\mathcal{L}_{\text{hard}} = -\log P(y | X).
+\end{equation}
+
+\textbf{软标签监督。} 如第IV-A节挑战2所述，硬标签丢弃了TFFM间的相对性能排序信息。为保留此类信息，本文引入软标签监督，将全部 $K$ 个TFFM的误差分布编码为监督信号。
+
+基于误差矩阵，对每个片段计算全部 $K$ 个TFFM的MAE，通过带温度系数的逆MAE归一化构造概率分布。标准逆MAE在TFFM性能接近时产生的分布过于平滑，难以区分细微差异。为此引入温度系数 $\tau_{\text{rank}}$ 控制分布锐度：
+\begin{equation}
+\tilde{y}_i^{(k)} = \frac{\bigl(1/\text{MAE}(M_k(X_i), Y_i^{\text{true}})\bigr)^{1/\tau_{\text{rank}}}}{\sum_{j=1}^{K} \bigl(1/\text{MAE}(M_j(X_i), Y_i^{\text{true}})\bigr)^{1/\tau_{\text{rank}}}},
+\end{equation}
+其中 $\tau_{\text{rank}} < 1$ 时拉大高、低误差TFFM之间的权重差距，增强对次优TFFM的惩罚。$\tau_{\text{rank}}$ 由验证集网格搜索确定为0.2。
+
+软标签损失采用KL散度，使模型输出分布 $P$ 逼近软标签分布 $\tilde{y}$：
+\begin{equation}
+\mathcal{L}_{\text{soft}} = D_{KL}(\tilde{y} \| P) = \sum_{k=1}^{K} \tilde{y}^{(k)} \log \frac{\tilde{y}^{(k)}}{P(k|X)}.
+\end{equation}
+
+\textbf{总损失。} 综合上述模块，总损失为：
+\begin{equation}
+\mathcal{L} = (1-\lambda_{CL})[(1-\alpha)\mathcal{L}_{\text{hard}} + \alpha\mathcal{L}_{\text{soft}}] + \lambda_{CL}\mathcal{L}_{\text{CL}}.
+\end{equation}
+
+其中 $\alpha=0.7$，$\lambda_{CL}=0.1$，通过验证集网格搜索确定。
+
+\textbf{预测流程。} 推理时，给定新片段 $X$，模型执行以下步骤：(1) 提取原始特征并经已拟合的PCA和StandardScaler变换得到536维特征向量 $F$；(2) 若场景描述可用，加载离线预计算的文本嵌入 $S$，否则以零向量替代；(3) 将 $F$（及可选的 $S$）送入TFFM选择器前向传播，得到选择概率分布 $P$；(4) 取 $\arg\max_k P(k|X)$ 作为选中TFFM的索引，输出其预测 $\hat{Y} = M_{k}(X)$。
+
+综上，细粒度模型通过上述组件实现了一种面向交通预测的逐实例模型选择方法。其在概念上与动态回归器选择~\cite{des_survey,mendes2012ensemble}相关，但有两个关键区别：以对比学习和软标签监督替代传统的能力区域与硬投票机制，且目标为领域特定的——利用预训练TFFM的互补优势降低交通预测误差，而非通用分类器选择。
+
+\section{实验}
+
+\subsection{实验设置}
+
+\subsubsection{评价指标}
+
+采用以下评价指标。
+
+\textbf{平均绝对误差（MAE）}：对于片段 $X_i$ 和TFFM $M_k$，MAE定义为该片段上所有节点预测误差绝对值的平均：
+\begin{equation}
+\text{MAE}(M_k(X_i), Y_i^{\text{true}}) = \frac{1}{N}\sum_{n=1}^{N} |M_k(X_i)_n - Y_{i,n}^{\text{true}}|.
+\end{equation}
+
+\textbf{Oracle差距}：衡量方法与Oracle理论上界 $\mathrm{MAE}_{\mathrm{Oracle}}$ 的相对距离，定义为 $(\mathrm{MAE}_{\mathrm{pred}} - \mathrm{MAE}_{\mathrm{Oracle}}) / \mathrm{MAE}_{\mathrm{Oracle}}$，其中 $\mathrm{MAE}_{\mathrm{Oracle}} = \frac{1}{N}\sum_{i=1}^{N}\min_{k \in \{1,\ldots,K\}} \mathrm{MAE}(M_k(X_i), Y_i^{\mathrm{true}})$，即逐片段独立选择最优模型所能达到的最低平均MAE。该上界限定于候选TFFM池内（pool-restricted Oracle），并非无约束的理论最优。
+
+此外报告相比随机选择和相比最佳单TFFM的提升率。
+
+\subsubsection{数据集}
+
+实验使用四个加州PeMS公开数据集~\cite{pems}：PEMS03（358节点）、PEMS04（307节点）、PEMS07（883节点）、PEMS08（170节点），采样频率均为5分钟。原始数据以12步窗口、1步步长滑动切分为时间片段。四个数据集覆盖不同都市区，共享统一的PeMS传感器基础设施，使得性能差异可归因于交通模式本身而非采集协议等技术变量。向不同传感器系统（如METR-LA）的迁移留待未来工作。
+
+\textbf{选择器数据划分策略}：每个数据集分别按时序进行60\%/20\%/20\%划分后，将四个数据集的训练、验证、测试集分别合并。
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\caption{数据集统计信息。}
+\label{tab:datasets}
+\begin{tabular}{l*{4}{p{\dimexpr0.175\columnwidth-2\tabcolsep\relax}}}
+\hline
+数据集 & 节点数 & 训练 & 验证 & 测试 \\
+\hline
+PEMS03 & 358 & 15600 & 5200 & 5200 \\
+PEMS04 & 307 & 9600 & 3200 & 3200 \\
+PEMS07 & 883 & 16800 & 5600 & 5600 \\
+PEMS08 & 170 & 9600 & 3200 & 3200 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{TFFM}
+
+\textbf{入选标准。} 八个TFFM基于两项标准入选：(1) 每个模型至少在部分片段上取得最低MAE，无TFFM被一致占优；(2) 全局最优模型在大量片段上并非最优，确认了真正的片段级互补性。本文目标是评估模型将TFFM与片段匹配的能力，而非组建性能最强的TFFM集合。
+
+\textbf{模型构成。} TFFM集合覆盖三类架构：(1) \textbf{扩散卷积}：DCRNN~\cite{dcrnn}、D2STGNN~\cite{d2stgnn}；(2) \textbf{自适应图学习}：AGCRN~\cite{agcrn}、GWN~\cite{graphwavenet}；(3) \textbf{检索增强}：四个基于GraphWaveNet~\cite{graphwavenet}与RAFT检索范式~\cite{raft}的变体——GWNet（门控融合）、SpatFuSE（空间元信息感知融合）、ChronoM（残差校正融合~\cite{resnet}）、TRUST（可靠性平滑融合），共享同一骨架，仅融合策略不同。四个RAFT变体整体性能低于池中其余模型，但其内部最优者因数据集而异——四个变体各在一个数据集上取得组内最低MAE——表明融合策略的差异在不同交通环境下产生了一致的、可被利用的性能分化。五模型池（DCRNN、GWN、AGCRN、D2STGNN、GWNet）下增益为3.03\%，八模型池下增益为3.88\%，额外RAFT变体在少部分片段上的互补价值贡献了剩余0.85个百分点的增益。代码与全部八个模型的预训练权重将开源发布。
+
+所有八个TFFM均以预训练权重形式提供，在细粒度模型pipeline中仅用于前向推理生成预测结果，不涉及任何训练或微调。
+
+\subsubsection{细粒度模型配置}
+
+TFFM选择器：ResNet结构，5个残差块，中间通道64。输入536维（512时序+24统计），经BatchNorm1d逐特征归一化。数据集嵌入维度32。输出8维，选择头最后一层无偏置。训练批次大小128，最大训练轮数30，初始学习率$1\times10^{-4}$，Adam优化器+余弦退火调度。软标签权重 $\alpha=0.7$，软标签温度 $\tau_{\text{rank}}=0.2$，对比学习权重 $\lambda_{CL}=0.1$，对比学习温度 $\tau_{CL}=0.20$。训练中应用梯度裁剪（$\max\_norm=1.0$）。以上超参数均在验证集上网格搜索确定。随机种子：42。所有实验使用5个随机种子（42, 123, 456, 789, 1024）重复运行；标准差始终低于0.07 MAE。
+
+\subsubsection{基线方法}
+
+\begin{enumerate}
+\item \textbf{最佳单TFFM（Best Single）}：各数据集上整体MAE最低的单一TFFM，代表传统单模型范式的最佳水平。
+\item \textbf{随机选择（Random）}：均匀随机选取模型，作为基础性能参考。
+\item \textbf{加权集成（Weighted Ensemble）}：对8个TFFM预测进行静态加权组合，各模型权重与其在该数据集上整体MAE的倒数成正比。
+\item \textbf{动态加权集成（Dynamic Weighted Ensemble）}：对8个TFFM预测进行逐片段加权组合，使用细粒度模型输出的逐片段softmax概率作为集成权重。
+\item \textbf{XGBoost}：梯度提升树分类器（200棵树，最大深度8），使用完整536维特征向量。
+\item \textbf{Prototypical Networks}~\cite{prototypical}：基于原型度量的元学习方法。
+\item \textbf{SimCLR}~\cite{simclr}：基于数据增强的对比学习分类器。
+\item \textbf{TS2Vec}~\cite{ts2vec}：层次化时间序列对比学习分类器。
+\item \textbf{KNN-DCS}：$k$近邻分类器，$k=5$（由验证集调优确定），使用完整536维特征向量。
+\item \textbf{时态持久（Temporal Persistence）}：直接复用上一片段的最优TFFM预测当前片段，无需训练。
+\item \textbf{频率加权先验（Frequency-Weighted Prior）}：按训练集上各TFFM作为最优模型的频率加权随机选择，不使用任何输入特征，用于检验选择器是否仅学习先验分布。
+\end{enumerate}
+
+\subsection{主要结果：片段级细粒度预测}
+
+\subsubsection{整体性能对比}
+
+表 \ref{tab:results} 展示了各方法在四个数据集上的MAE对比。
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{0.92}
+\caption{片段级预测性能对比（MAE，越低越好）}
+\label{tab:results}
+\begin{tabular}{p{\dimexpr0.28\textwidth-2\tabcolsep\relax}*{5}{p{\dimexpr0.144\textwidth-2\tabcolsep\relax}}}
+\hline
+方法 & PEMS03 & PEMS04 & PEMS07 & PEMS08 & 平均 \\
+\hline
+最佳单TFFM & 13.17 & 17.38 & 18.79 & 13.60 & 15.74 \\
+随机选择 & 13.98 ± 0.14 & 19.85 ± 0.12 & 23.98 ± 0.09 & 14.44 ± 0.18 & 18.06 ± 0.07 \\
+加权集成 & 14.61 & 20.94 & 23.50 & 14.97 & 18.51 \\
+动态加权集成 & 13.03 ± 0.04 & 16.55 ± 0.06 & 18.98 ± 0.03 & 13.72 ± 0.04 & 15.57 ± 0.02 \\
+XGBoost & 14.82 ± 0.02 & 18.23 ± 0.02 & 19.33 ± 0.02 & 16.72 ± 0.02 & 17.01 ± 0.02 \\
+ProtoNet & 15.05 ± 0.24 & 21.09 ± 0.25 & 25.35 ± 0.14 & 14.80 ± 0.32 & 19.07 ± 0.12 \\
+SimCLR & 13.49 ± 0.15 & 17.38 ± 0.16 & 18.94 ± 0.12 & 14.57 ± 0.13 & 16.10 ± 0.07 \\
+TS2Vec & 13.17 ± 0.13 & 17.38 ± 0.22 & 18.94 ± 0.16 & 13.60 ± 0.15 & 15.77 ± 0.08 \\
+KNN-DCS & 13.29 & 16.57 & 19.16 & 14.30 & 15.92 \\
+时态持久 & 13.50 & 16.50 & 18.95 & 14.97 & 15.98 \\
+频率加权先验 & 13.63 ± 0.04 & 16.83 ± 0.03 & 19.09 ± 0.04 & 14.50 ± 0.04 & 16.01 ± 0.02 \\
+\textbf{细粒度模型} & \textbf{12.74 ± 0.04} & \textbf{16.10 ± 0.06} & \textbf{18.29 ± 0.04} & \textbf{13.38 ± 0.05} & \textbf{15.13 ± 0.03} \\
+Oracle上界 & 12.51 & 15.84 & 18.00 & 13.13 & 14.87 \\
+\hline
+Oracle差距(\%) & 1.84 & 1.64 & 1.61 & 1.90 & 1.75 \\
+vs 最佳单TFFM(\%) & 3.26 & 7.36 & 2.66 & 1.62 & 3.88 \\
+vs 随机(\%) & 8.87 & 18.89 & 23.73 & 7.34 & 16.22 \\
+vs 加权集成(\%) & 12.80 & 23.11 & 22.17 & 10.62 & 18.26 \\
+vs 动态加权集成(\%) & 2.23 & 2.72 & 3.64 & 2.48 & 2.83 \\
+vs 频率先验(\%) & 6.53 & 4.34 & 4.19 & 7.72 & 5.50 \\
+vs KNN-DCS(\%) & 4.14 & 2.84 & 4.54 & 6.43 & 4.96 \\
+\hline
+\multicolumn{6}{p{\textwidth}}{\footnotesize 注：±后的数值为5次随机种子（选择方法）或5次随机种子（频率加权先验）的标准差。平均值列的±由各数据集标准差通过误差传播公式计算。Oracle上界、最佳单TFFM、加权集成和KNN-DCS为定值。} \\
+\end{tabular}
+\end{table*}
+
+\textbf{核心发现：}
+
+细粒度模型平均MAE为15.13，相比最佳单TFFM降低3.88\%，相比随机选择降低16.22\%。\textbf{模型接近Oracle上界}：Oracle差距仅为1.75\%（各数据集1.61\%--1.90\%），表明逐段选择策略回收了TFFM池内绝大部分互补性收益。在所有数据集上，细粒度模型一致优于全部静态集成、动态集成和表示学习基线。
+
+上述收益来源于TFFM间的互补性。性能提升幅度与互补程度正相关：PEMS04提升最大（7.36\%），而PEMS08提升较小（1.62\%）——其Best Single（13.60）与Oracle上界（13.13）仅相差0.47，互补空间本身有限。互补性的另一重要体现在于尾部风险抑制：最佳单TFFM在约2\%的片段上排名末位，细粒度模型在这些片段上以约95\%的概率选出top-3 TFFM，有效规避了单一模型无法避免的灾难性误差。
+
+进一步验证表明，选择器的性能来自基于特征的条件选择，而非学习平凡模式。细粒度模型相比频率加权先验降低MAE 5.50\%，逐段选择器输出与先验分布的KL散度均值为0.30--0.44（仅0.8\%--9.6\%的片段KL$<$0.05），证实选择器基于片段特征进行实质性条件调整而非复述全局先验。频率加权先验（16.01）甚至差于最佳单TFFM（15.74），说明仅依赖训练集最优频率抽样反而有害——条件选择不可或缺。KNN-DCS（15.92）使用相同536维特征但表现逊于最佳单TFFM，表明特征空间近邻关系与TFFM最优性之间并无简单对应；细粒度模型相比KNN-DCS提升4.96\%，直接度量了所学习的判别性表示相比近邻检索的增益。
+
+\subsection{消融实验}
+
+表 \ref{tab:ablation} 展示了六种消融配置的结果，变化三个因素：输入模态（TS-only vs.\ TS+Text）、监督类型（硬标签 vs.\ 硬+软标签）以及元数据引导对比损失的有无。TS-only H+C 配置在本文框架中不可行（对比目标需文本作为第二模态）。移除某损失项时剩余损失权重按比例重新归一化。
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{消融实验结果（MAE）。}
+\label{tab:ablation}
+\begin{tabular}{llrrrrr}
+\hline
+输入 & 配置 & PEMS03 & PEMS04 & PEMS07 & PEMS08 & 平均 \\
+\hline
+TS-only & H & 13.57 & 17.39 & 19.18 & 15.00 & 16.29 \\
+TS-only & H+S & 13.17 & 16.69 & 18.68 & 14.60 & 15.79 \\
+\hline
+TS+Text & H & 13.39 & 16.86 & 18.96 & 14.73 & 15.99 \\
+TS+Text & H+S & 13.11 & 16.47 & 18.58 & 14.43 & 15.65 \\
+TS+Text & H+C & 13.26 & 16.65 & 18.46 & 14.58 & 15.74 \\
+TS+Text & \textbf{F} & \textbf{12.74} & \textbf{16.10} & \textbf{18.29} & \textbf{13.38} & \textbf{15.13} \\
+\hline
+\end{tabular}
+\end{table}
+
+{\footnotesize 五次随机种子的标准差：TS-only H: ±0.04--0.07, TS-only H+S: ±0.02--0.06, H: ±0.03--0.06, H+S: ±0.03--0.06, H+C: ±0.03--0.06, F: ±0.03--0.07。}
+
+\textbf{分析：} 文本特征与软标签各自提供独立增益，对比学习在软标签基础上进一步放大了文本特征的价值。完整模型F相比纯硬标签H降低MAE 5.38\%，超过了软标签与对比学习单独贡献之和（2.13\% + 1.56\%），表明判别性引导与表示对齐产生了协同效应。
+
+\subsection{超参数敏感性分析}
+
+\subsubsection{特征维度与损失权重敏感性}
+
+图 \ref{fig:sensitivity} 展示了特征维度和损失权重的敏感性分析。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{sensitivity_combined.pdf}
+\caption{敏感性分析。（a）特征维度 vs.\ 平均MAE；（b）$\alpha$--$\lambda_{CL}$ 网格上的损失权重敏感性。}
+\label{fig:sensitivity}
+\end{figure}
+
+\textbf{特征维度。} 如图 \ref{fig:sensitivity}(a) 所示，512+24维配置取得最优MAE（15.13），维度过低丢失判别信息、过高引入冗余，呈U型趋势。在 $\alpha \in \{0, 0.1, 0.3, 0.5, 0.7, 0.8\}$ 和 $\lambda_{CL} \in \{0, 0.1, 0.2, 0.3, 0.5\}$ 的网格上搜索最优损失权重，每个配置5个随机种子。图 \ref{fig:sensitivity}(b) 热力图显示全局最优位于 $\alpha{=}0.7$、$\lambda_{CL}{=}0.1$。
+
+\subsubsection{残差块层数与温度系数敏感性}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{temperature_blocks_combined.pdf}
+\caption{敏感性分析。（a）温度系数 $\tau_{\text{rank}}$ 与 $\tau_{CL}$；（b）残差块数量 vs.\ 平均MAE。}
+\label{fig:temperature}
+\end{figure}
+
+图 \ref{fig:temperature}(a) 展示了两个温度系数的独立消融，均呈U型趋势，最优值分别为 $\tau_{\text{rank}}{=}0.2$ 和 $\tau_{CL}{=}0.20$，在分布锐度与对单一模型过度集中之间取得了平衡。如图 \ref{fig:temperature}(b) 所示，5层残差块取得最优平均MAE（15.21），3--4层存在中度欠拟合，6--7层性能趋于饱和，呈U型趋势；较窄的性能范围（15.21--15.28）表明选择器对网络深度的适度变化具有良好的鲁棒性。
+
+\section{讨论与局限性}
+
+细粒度模型在四个公开数据集上取得了良好结果，但仍存在以下局限。
+
+\subsection{鲁棒性与泛化性}
+
+\textbf{场景与时域。} 当前评估仅覆盖标准交通条件下的单一12步（1小时）预测时域；极端场景（事故、恶劣天气、异常拥堵、传感器故障）及更短时域（如15或30分钟）下的性能尚未验证。
+
+\textbf{统计报告。} 步长为1的设置对应5分钟预测更新频率，与实时交通管控需求相符；该设置导致相邻片段重叠91.7\%，引发时序自相关。本文以日历日为聚类单元计算聚类稳健标准误校正自相关影响，并以步长$\Delta=12$构造无重叠片段进行独立验证：非重叠设置下配对$t$检验在各数据集上均显著（$p < 0.05$），平均MAE为15.21（vs.\ 原始15.13），验证了结论对片段重叠的稳健性。$\Delta=12$下训练样本缩减至约1/12，增益略有下降，符合监督学习的一般规律。
+
+\textbf{PeMS之外的泛化性。} 所有实验均基于加州PeMS系统的四个数据集。共享PeMS基础设施控制了数据采集层面的混杂变量，使实验能够聚焦于交通模式本身对TFFM选择的影响；但对METR-LA等不同传感器网络的泛化性尚未验证，留待未来工作。
+
+\subsection{可解释性与部署实用性}
+
+\textbf{黑箱选择决策。} 模型的TFFM选择机制本质上是不透明的：目前无法明确何种交通条件下偏好选择何种TFFM。时间一致性分析（见第I节）确认了互补性具有时序一致性，但其具体本质——何种架构机制在何种交通模式下占优——尚未被表征。深度学习模型的可解释性本身是一个活跃且独立的研究方向，超出了本文逐段选择框架的验证范围，留待未来工作。
+
+\textbf{计算开销。} 有预训练权重时，候选TFFM仅需前向推理构造误差矩阵，训练成本集中于轻量级ResNet选择器（约0.5M参数），在单张RTX 3090上约需1.5小时。无预训练权重时需从头训练全部TFFM——但选择单一最佳模型的常规流程同样需要评估所有候选模型，成本相当。当新TFFM出现时，仅需用其预训练权重执行推理以扩充误差矩阵，然后重新训练选择器（约1.5小时）。推理时选择器确定目标TFFM后仅执行该模型，选择器前向传播（约1ms/片段）开销可忽略，推理延迟由被选中的TFFM主导。文本特征和PCA矩阵均离线预计算。
+
+\subsection{实验覆盖与模型池}
+
+\textbf{模型池与策略。} 本工作引入了细粒度模型策略：通过软标签和对比学习训练内部选择器，实现可学习的逐片段模型协作机制。与NLP模型路由（如Switch Transformers）的关键区别在于，本方法的TFFM是独立预训练的领域特定模型。本文TFFM池的构建旨在利用不同架构模型的互补优势进行逐段选择，而非组建性能最强的候选池。TFFM池更新时模型需重新训练，但领域模型创新速度适中、单模型边际增益趋缓，重训练成本可被推理请求摊销。未来工作可扩展至Mixture-of-Experts方法~\cite{shazeer2017moe}和元学习模型推荐。
+
+\section{结论}
+
+本文针对交通流量预测中的细粒度预测问题，提出了\emph{细粒度模型（Fine-grained Model）}，通过逐片段自适应选择机制利用多TFFM的互补优势。该模型通过软标签监督、元数据引导对比对齐和统一特征提取三个组件，内部集成多个TFFM进行逐片段选择。在四个PeMS数据集上，MAE相比最佳单TFFM降低3.88\%，相比随机选择降低16.22\%（Oracle差距1.75\%）；消融实验确认各部分均贡献互补增益。本工作为多TFFM细粒度选择策略在PeMS系统内时空预测任务中的可行性提供了实证支持。未来工作将针对第VI节讨论的局限性展开，重点关注异常场景鲁棒性、可解释性分析和基线扩展。
+
+\section*{致谢}
+
+感谢国家自然科学基金（项目编号：XXXXXX）对本研究的支持。
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
