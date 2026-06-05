@@ -1,0 +1,30 @@
+# 数据集
+代码/data/
+
+# BERT预训练模型 (可通过HuggingFace下载)
+代码/models/blocks/bert-base-uncased/
+
+# 训练结果/权重
+代码/results/
+
+# Python缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# LaTeX编译产物
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
